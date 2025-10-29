@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Flappy-Style Game</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden; /* Prevents scrollbars */
+            background-color: #333;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            font-family: 'Arial', sans-serif;
+            color: white;
+        }
+        canvas {
+            display: block;
+            background-color: #70c5ce; /* Classic light blue sky */
+            max-width: 900px;
+            max-height: 900px;
+            width: 100%;
+            height: 100%;
+            touch-action: none; /* Prevents double-tap zoom on mobile */
+        }
+    </style>
+</head>
+<body>
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        window.addEventListener('load', function() {
+            const canvas = document.getElementById('gameCanvas');
+            const ctx = canvas.getContext('2d');
+
+            // --- Asset Filenames ---
+            const ASSET_PLAYER = 'character.png';
+            const ASSET_OBSTACLE = 'obstacle.png';
+            const ASSET_FLY = 'fly_sound.mp3';
+            const ASSET_CRASH = 'ladgaya.mp3';
+            const ASSET_LOST_PLAY_AGAIN = 'lostplayagain.png'; // Asset for restart
+
+            // --- Game Physics & Settings ---
+            const GRAVITY = 0.3;
+            const LIFT = -6;
+            const GAME_SPEED = 2.5;
+            const PLAYER_SIZE = 40; // Used for circle fallback
+            const PLAYER_TILT_AMOUNT = 0.05; // Radians per velocity unit
+            
+            const PIPE_GAP = 150;
+            const GAME_PIPE_WIDTH = 80; // The rendered width of the pipe in-game
+            const PIPE_SPAWN_RATE = 120; // Frames between new pipes
+            const INITIAL_PIPE_DELAY_FRAMES = 120; // Delay for first pipe spawn (2 seconds at 60fps)
+            
+            // --- Game State ---
+            let gameState = 'start'; // 'start', 'playing', 'over'
+            let frames = 0;
+            let player;
+            let obstacles = [];
+
+            // --- Asset Loading ---
+            let assetsLoaded = 0;
+            const TOTAL_ASSETS = 5; // Updated total assets
+            let playerImageLoaded = false;
+            let obstacleImageLoaded = false;
+            let lostPlayAgainImageLoaded = false;
+
+            // Player Asset
+            const playerImage = new Image();
+            playerImage.src = ASSET_PLAYER;
+            playerImage.onload = () => {
+                playerImageLoaded = true;
+                assetLoaded();
+            };
+            playerImage.onerror = () => {
+                console.warn(`Failed to load ${ASSET_PLAYER}. Using fallback.`);
+                assetLoaded(); // Still count as "loaded" to start game
+            };
+
+            // Obstacle Asset (processed to offscreen canvas)
+            const obstacleSourceImage = new Image();
+            const pipeImage = document.createElement('canvas'); // Offscreen canvas
+            const pipeCtx = pipeImage.getContext('2d');
+            obstacleSourceImage.src = ASSET_OBSTACLE;
+            
+            obstacleSourceImage.onload = () => {
+                processObstacleImage();
+                obstacleImageLoaded = true;
+                assetLoaded();
+            };
+            obstacleSourceImage.onerror = () => {
+                console.warn(`Failed to load ${ASSET_OBSTACLE}. Using fallback.`);
+                assetLoaded(); // Still count as "loaded" to start game
+            };
+
+            // Lost Play Again Asset
+            const lostPlayAgainImage = new Image();
+            lostPlayAgainImage.src = ASSET_LOST_PLAY_AGAIN;
+            lostPlayAgainImage.onload = () => {
+                lostPlayAgainImageLoaded = true;
+                assetLoaded();
+            };
+            lostPlayAgainImage.onerror = () => {
+                console.warn(`Failed to load ${ASSET_LOST_PLAY_AGAIN}. Using text fallback.`);
+                assetLoaded(); // Still count as "loaded" to start game
+            };
+
+            // Audio Assets
+            const flySound = new Audio(ASSET_FLY);
+            flySound.loop = true;
+            flySound.oncanplaythrough = assetLoaded;
+            flySound.onerror = () => {
+                console.warn(`Failed to load ${ASSET_FLY}.`);
+                assetLoaded();
+            };
+
+            const crashSound = new Audio(ASSET_CRASH);
+            crashSound.oncanplaythrough = assetLoaded;
+            crashSound.onerror = () => {
+                console.warn(`Failed to load ${ASSET_CRASH}.`);
+                assetLoaded();
+            };
+
+            /**
+             * Processes the loaded obstacle.png.
+             * Rotates it if landscape and scales it to GAME_PIPE_WIDTH
+             * while preserving aspect ratio, drawing it to the offscreen pipeImage canvas.
+             */
+            function processObstacleImage() {
+                const isLandscape = obstacleSourceImage.width > obstacleSourceImage.height;
+                
+                const sourceWidth = obstacleSourceImage.width;
+                const sourceHeight = obstacleSourceImage.height;
+
+                // Determine the "natural" vertical dimensions
+                const naturalVerticalWidth = isLandscape ? sourceHeight : sourceWidth;
+                const naturalVerticalHeight = isLandscape ? sourceWidth : sourceHeight;
+
+                // Calculate scale to match our game's pipe width
+                const scale = GAME_PIPE_WIDTH / naturalVerticalWidth;
+                const gamePipeHeight = naturalVerticalHeight * scale;
+
+                // Set offscreen canvas dimensions
+                pipeImage.width = GAME_PIPE_WIDTH;
+                pipeImage.height = gamePipeHeight;
+
+                if (isLandscape) {
+                    // Rotate and draw
+                    pipeCtx.translate(GAME_PIPE_WIDTH / 2, gamePipeHeight / 2);
+                    pipeCtx.rotate(Math.PI / 2); // 90 degrees
+                    // Draw centered
+                    pipeCtx.drawImage(
+                        obstacleSourceImage, 
+                        -gamePipeHeight / 2, 
+                        -GAME_PIPE_WIDTH / 2, 
+                        gamePipeHeight, 
+                        GAME_PIPE_WIDTH
+                    );
+                } else {
+                    // Just draw scaled
+                    pipeCtx.drawImage(
+                        obstacleSourceImage, 
+                        0, 0, 
+                        GAME_PIPE_WIDTH, 
+                        gamePipeHeight
+                    );
+                }
+                console.log('Obstacle image processed and pre-rendered.');
+            }
+
+            /**
+             * Tracks loaded assets and starts the game loop when all are ready.
+             */
+            function assetLoaded() {
+                assetsLoaded++;
+                if (assetsLoaded === TOTAL_ASSETS) {
+                    console.log('All assets loaded. Starting game.');
+                    // Set initial canvas size and start loop
+                    onResize();
+                    gameLoop();
+                }
+            }
+
+            // --- Player Object ---
+            class Player {
+                constructor() {
+                    this.x = canvas.width / 3;
+                    this.y = canvas.height / 2;
+                    this.velocityY = 0;
+                    this.width = playerImageLoaded ? playerImage.width * (PLAYER_SIZE / playerImage.height) : PLAYER_SIZE;
+                    this.height = PLAYER_SIZE;
+                }
+
+                update() {
+                    this.velocityY += GRAVITY;
+                    this.y += this.velocityY;
+
+                    // Ground collision
+                    if (this.y + this.height / 2 > canvas.height) {
+                        this.y = canvas.height - this.height / 2;
+                        this.velocityY = 0;
+                        gameOver();
+                    }
+                }
+
+                draw() {
+                    ctx.save();
+                    ctx.translate(this.x, this.y);
+                    
+                    // Calculate tilt
+                    let angle = this.velocityY * PLAYER_TILT_AMOUNT;
+                    // Clamp angle for a max/min tilt
+                    angle = Math.max(-Math.PI / 4, Math.min(Math.PI / 4, angle));
+                    ctx.rotate(angle);
+
+                    if (playerImageLoaded) {
+                        // Draw image centered
+                        ctx.drawImage(playerImage, -this.width / 2, -this.height / 2, this.width, this.height);
+                    } else {
+                        // Fallback: draw a circle
+                        ctx.fillStyle = '#FFFF00'; // Yellow
+                        ctx.beginPath();
+                        ctx.arc(0, 0, this.width / 2, 0, Math.PI * 2);
+                        ctx.fill();
+                    }
+                    ctx.restore();
+                }
+
+                jump() {
+                    this.velocityY = LIFT;
+                }
+            }
+
+            // --- Game Loop ---
+            function gameLoop() {
+                update();
+                draw();
+                frames++;
+                requestAnimationFrame(gameLoop);
+            }
+
+            // --- Update Logic ---
+            function update() {
+                if (gameState !== 'playing') return;
+
+                player.update();
+                updateObstacles();
+                checkCollisions();
+            }
+
+            // --- Draw Logic ---
+            function draw() {
+                // Clear canvas
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+                if (gameState === 'start') {
+                    drawText("Click / Tap to Start", canvas.height / 2, 30);
+                } else {
+                    // Draw obstacles
+                    drawObstacles();
+                    // Draw player
+                    player.draw();
+
+                    if (gameState === 'over') {
+                        if (lostPlayAgainImageLoaded) {
+                            // --- Draw the user's "Lost Play Again" image ---
+                            // It replaces all other text
+                            
+                            // Define a max width for the image (e.g., 80% of canvas)
+                            const maxImgWidth = canvas.width * 0.8;
+                            const img = lostPlayAgainImage;
+                            
+                            // Calculate scale to fit, while maintaining aspect ratio
+                            const scale = Math.min(1, maxImgWidth / img.width);
+                            
+                            const scaledWidth = img.width * scale;
+                            const scaledHeight = img.height * scale;
+                            
+                            // Calculate centered coordinates
+                            const imgX = (canvas.width - scaledWidth) / 2;
+                            const imgY = (canvas.height - scaledHeight) / 2;
+                            
+                            ctx.drawImage(img, imgX, imgY, scaledWidth, scaledHeight);
+                            
+                        } else {
+                            // --- Fallback if image fails to load ---
+                            drawText("Game Over", canvas.height / 2 - 20, 40, "red");
+                            drawText("Click to Restart", canvas.height / 2 + 20, 20);
+                        }
+                    }
+                }
+            }
+
+            // --- Obstacle Logic ---
+            function updateObstacles() {
+                // Spawn new obstacles
+                // Check if frames is at or past the delay, and the remainder is 0
+                if (frames >= INITIAL_PIPE_DELAY_FRAMES && (frames - INITIAL_PIPE_DELAY_FRAMES) % PIPE_SPAWN_RATE === 0) {
+                    const gapY = Math.random() * (canvas.height - PIPE_GAP * 2) + PIPE_GAP;
+                    obstacles.push({ x: canvas.width, gapY: gapY });
+                }
+
+                // Move obstacles
+                for (let i = obstacles.length - 1; i >= 0; i--) {
+                    obstacles[i].x -= GAME_SPEED;
+
+                    // Remove off-screen obstacles
+                    if (obstacles[i].x + GAME_PIPE_WIDTH < 0) {
+                        obstacles.splice(i, 1);
+                    }
+                }
+            }
+
+            function drawObstacles() {
+                for (const obs of obstacles) {
+                    const topPipeBottomY = obs.gapY - PIPE_GAP / 2;
+                    const bottomPipeTopY = obs.gapY + PIPE_GAP / 2;
+                    const topPipeHeight = topPipeBottomY;
+                    const bottomPipeHeight = canvas.height - bottomPipeTopY;
+
+                    if (obstacleImageLoaded) {
+                        const pipeTexture = pipeImage; // Use the pre-rendered canvas
+                        const pipeTextureHeight = pipeImage.height;
+
+                        // --- Draw Bottom Pipe (Tiled) ---
+                        // We draw the texture repeatedly to fill the required height
+                        for (let y = bottomPipeTopY; y < canvas.height; y += pipeTextureHeight) {
+                            ctx.drawImage(
+                                pipeTexture,
+                                obs.x, 
+                                y,
+                                GAME_PIPE_WIDTH,
+                                pipeTextureHeight
+                            );
+                        }
+                        
+                        // --- Draw Top Pipe (Tiled & Flipped) ---
+                        ctx.save();
+                        // Translate to the bottom-left corner of the top pipe (where it ends)
+                        ctx.translate(obs.x, topPipeBottomY);
+                        // Scale to flip the Y axis, so drawing "down" (positive y) actually goes "up"
+                        ctx.scale(1, -1);
+                        
+                        // Draw the texture repeatedly from the new origin (0,0) which is (obs.x, topPipeBottomY)
+                        // 'y' goes from 0 up to the total height required for the top pipe
+                        for (let y = 0; y < topPipeHeight; y += pipeTextureHeight) {
+                            ctx.drawImage(
+                                pipeTexture,
+                                0, 
+                                y,
+                                GAME_PIPE_WIDTH,
+                                pipeTextureHeight
+                            );
+                        }
+                        ctx.restore();
+
+                    } else {
+                        // Fallback: draw rectangles (This logic was already correct)
+                        ctx.fillStyle = '#008000'; // Green
+                        // Top
+                        ctx.fillRect(obs.x, 0, GAME_PIPE_WIDTH, topPipeHeight);
+                        // Bottom
+                        ctx.fillRect(obs.x, bottomPipeTopY, GAME_PIPE_WIDTH, bottomPipeHeight);
+                    }
+                }
+            }
+
+            // --- Collision Logic ---
+            function checkCollisions() {
+                const p = player;
+                
+                for (const obs of obstacles) {
+                    // Check if player is within the horizontal bounds of the obstacle
+                    if (p.x + p.width / 2 > obs.x && p.x - p.width / 2 < obs.x + GAME_PIPE_WIDTH) {
+                        // Check if player is hitting the top or bottom pipe
+                        if (p.y - p.height / 2 < obs.gapY - PIPE_GAP / 2 || 
+                            p.y + p.height / 2 > obs.gapY + PIPE_GAP / 2) {
+                            gameOver();
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // --- Game State Management ---
+            function startGame() {
+                gameState = 'playing';
+                frames = 0; // Reset frames to 0 to respect the initial delay
+                playFlySound();
+            }
+
+            function gameOver() {
+                if (gameState === 'over') return; // Prevent multiple triggers
+                gameState = 'over';
+                stopFlySound();
+                playCrashSound();
+            }
+
+            function resetGame() {
+                player = new Player();
+                obstacles = [];
+                frames = 0; // Reset frames for start screen
+                gameState = 'start'; // Go back to start screen
+            }
+
+            // --- Audio Controls ---
+            function playFlySound() {
+                // play() returns a promise, which can fail if user hasn't interacted
+                flySound.play().catch(e => console.warn("Audio autoplay blocked."));
+            }
+
+            function stopFlySound() {
+                flySound.pause();
+                flySound.currentTime = 0;
+            }
+
+            function playCrashSound() {
+                crashSound.currentTime = 0;
+                crashSound.play();
+            }
+
+            // --- Utility Functions ---
+            function drawText(text, y, size, color = 'white') {
+                ctx.fillStyle = color;
+                ctx.strokeStyle = 'black';
+                ctx.lineWidth = 2;
+                ctx.font = `bold ${size}px Arial`;
+                ctx.textAlign = 'center';
+                ctx.fillText(text, canvas.width / 2, y);
+                ctx.strokeText(text, canvas.width / 2, y);
+            }
+
+            // --- Event Listeners ---
+            function handleInput(e) {
+                // Prevent default behavior (like space scrolling)
+                if (e.type === 'keydown') {
+                    e.preventDefault();
+                }
+                
+                if (gameState === 'start') {
+                    startGame();
+                    player.jump(); // First jump
+                } else if (gameState === 'playing') {
+                    player.jump();
+                } else if (gameState === 'over') {
+                    resetGame();
+                    // Game will wait for next click to start
+                }
+            }
+
+            document.addEventListener('keydown', (e) => {
+                if (e.code === 'Space') {
+                    handleInput(e);
+                }
+            });
+            canvas.addEventListener('mousedown', handleInput);
+            canvas.addEventListener('touchstart', (e) => {
+                e.preventDefault(); // Prevent mousedown from firing as well
+                handleInput(e);
+            });
+
+            // --- Resize Handling ---
+            function onResize() {
+                const w = Math.min(window.innerWidth, 900);
+                const h = Math.min(window.innerHeight, 900);
+                
+                canvas.width = w;
+                canvas.height = h;
+
+                // Reset game if it's not on the start screen
+                if (gameState !== 'start' || !player) {
+                    resetGame();
+                }
+                
+                // Redraw immediately to show start screen on new size
+                if(gameState === 'start') {
+                    draw();
+                }
+            }
+            
+            window.addEventListener('resize', onResize);
+
+            // Initial setup call is in assetLoaded
+        });
+    </script>
+</body>
+</html>
+
+
